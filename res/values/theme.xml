@@ -1,0 +1,20 @@
+<resources>
+    <string name="description">万事达美元卡人民币消费汇率，每日走势</string>
+    <color name="surface">@android:color/system_accent2_50</color>
+    <color name="ink">@android:color/system_accent2_900</color>
+    <color name="secondary">@android:color/system_accent2_700</color>
+    <color name="accent">@android:color/system_accent1_700</color>
+    <color name="chip">@android:color/system_accent1_100</color>
+    <color name="chipInk">@android:color/system_accent1_800</color>
+    <style name="Label">
+        <item name="android:fontFamily">sans-serif-medium</item>
+        <item name="android:textColor">@color/secondary</item>
+        <item name="android:includeFontPadding">false</item>
+        <item name="android:maxLines">1</item>
+        <item name="android:autoSizeTextType">uniform</item>
+        <item name="android:autoSizeMinTextSize">8sp</item>
+        <item name="android:autoSizeMaxTextSize">12sp</item>
+        <item name="android:autoSizeStepGranularity">0.5sp</item>
+        <item name="android:gravity">center_vertical</item>
+    </style>
+</resources>
