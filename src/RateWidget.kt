@@ -1,6 +1,7 @@
 package com.comestones.mastercardview
 
 import android.app.Activity
+import android.app.AlarmManager
 import android.app.PendingIntent
 import android.app.job.JobInfo
 import android.app.job.JobParameters
@@ -21,6 +22,7 @@ import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.PersistableBundle
 import android.view.View
 import android.widget.RemoteViews
 import android.widget.Toast
@@ -33,12 +35,15 @@ import java.time.LocalDate
 import java.util.Locale
 
 private const val JOB_ID = 1
+private const val CHECK = "com.comestones.mastercardview.CHECK"
+private const val MANUAL = "manual"
 private const val REFRESH = "com.comestones.mastercardview.REFRESH"
 private const val PERIOD = "com.comestones.mastercardview.PERIOD"
 
 private val Context.provider get() = ComponentName(this, RateWidget::class.java)
 private val Context.widgets get() = AppWidgetManager.getInstance(this)
 private val Context.jobs get() = getSystemService(JobScheduler::class.java)!!
+private val Context.alarms get() = getSystemService(AlarmManager::class.java)!!
 private val Context.store get() = File(noBackupFilesDir, "daily")
 private val Context.staging get() = File(noBackupFilesDir, "daily.new")
 
@@ -83,16 +88,13 @@ class MainActivity : Activity() {
 
 class RateWidget : AppWidgetProvider() {
     override fun onUpdate(context: Context, manager: AppWidgetManager, ids: IntArray) {
-        val rates = context.readRates()
-        if (rates.quotes.isEmpty() || rates.synced != today()) {
-            context.requestUpdate(rates, false)
-        } else {
-            context.display(rates)
-        }
+        context.checkIfDue()
     }
 
     override fun onReceive(context: Context, intent: Intent) {
         when (intent.action) {
+            CHECK, Intent.ACTION_BOOT_COMPLETED, Intent.ACTION_MY_PACKAGE_REPLACED,
+            Intent.ACTION_TIME_CHANGED -> context.checkIfDue()
             REFRESH -> context.requestUpdate(context.readRates(), true)
             PERIOD -> {
                 if (context.widgets.getAppWidgetIds(context.provider).isEmpty()) return
@@ -110,10 +112,25 @@ class RateWidget : AppWidgetProvider() {
     }
 
     override fun onDisabled(context: Context) {
+        context.alarms.cancel(context.command(CHECK))
         context.jobs.cancel(JOB_ID)
         context.store.delete()
         context.staging.delete()
     }
+}
+
+// The same PendingIntent replaces its previous alarm, including after a manual refresh.
+private fun Context.planNext(schedule: CheckSchedule, rates: Rates) {
+    alarms.setWindow(AlarmManager.RTC_WAKEUP, schedule.nextMillis(rates), 15 * 60_000L, command(CHECK))
+}
+
+private fun Context.checkIfDue() {
+    if (widgets.getAppWidgetIds(provider).isEmpty()) return
+    val rates = readRates()
+    val schedule = CheckSchedule()
+    // Schedule before starting I/O so a failed or stopped job cannot break the chain.
+    planNext(schedule, rates)
+    if (schedule.due(rates)) requestUpdate(rates, false) else display(rates)
 }
 
 private fun Context.requestUpdate(rates: Rates, manual: Boolean) {
@@ -121,7 +138,10 @@ private fun Context.requestUpdate(rates: Rates, manual: Boolean) {
     if (jobs.getPendingJob(JOB_ID) == null || manual) {
         val job = JobInfo.Builder(JOB_ID, ComponentName(this, FetchJob::class.java))
             .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
-        if (manual) job.setOverrideDeadline(0)
+        if (manual) {
+            job.setExtras(PersistableBundle().apply { putBoolean(MANUAL, true) })
+            job.setOverrideDeadline(0)
+        }
         if (jobs.schedule(job.build()) != JobScheduler.RESULT_SUCCESS) {
             display(rates, failed = true)
             return
@@ -135,6 +155,11 @@ class FetchJob : JobService() {
 
     override fun onStartJob(params: JobParameters): Boolean {
         if (widgets.getAppWidgetIds(provider).isEmpty()) return false
+        // A job may have been waiting for connectivity across multiple slots or midnight.
+        val current = readRates()
+        val start = CheckSchedule()
+        planNext(start, current)
+        if (!params.extras.getBoolean(MANUAL) && !start.due(current)) return false
         val main = Handler(Looper.getMainLooper())
         running = Thread {
             val worker = Thread.currentThread()
@@ -152,15 +177,21 @@ class FetchJob : JobService() {
                     if (widgets.getAppWidgetIds(provider).isEmpty()) return@post
                     // Read again after the network call to preserve any period change.
                     val old = readRates()
+                    val now = CheckSchedule()
                     val fresh = try {
-                        rows?.let { old.merge(it, today()) }
+                        rows?.let { old.merge(it, now.day, now.slot) }
                     } catch (_: IllegalArgumentException) {
                         null
                     }
-                    if (fresh != null && (old.synced != fresh.synced || old.quotes != fresh.quotes)) {
-                        saveRates(fresh)
+                    val result = fresh ?: if (old.checkedDay <= now.day) {
+                        Rates(old.quotes, old.week, now.day, now.slot)
+                    } else old
+                    if (old.checkedDay != result.checkedDay || old.checkedSlot != result.checkedSlot ||
+                        old.quotes != result.quotes) {
+                        saveRates(result)
                     }
-                    display(fresh ?: old, failed = fresh == null)
+                    planNext(now, result)
+                    display(result, failed = fresh == null)
                 } finally {
                     jobFinished(params, false)
                 }
@@ -172,7 +203,8 @@ class FetchJob : JobService() {
     override fun onStopJob(params: JobParameters): Boolean {
         running?.interrupt()
         running = null
-        return widgets.getAppWidgetIds(provider).isNotEmpty()
+        // Keep the next scheduled check instead of adding system backoff retries.
+        return false
     }
 }
 

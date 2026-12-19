@@ -5,7 +5,6 @@ import java.net.URL
 import java.nio.ByteBuffer
 import java.time.DateTimeException
 import java.time.LocalDate
-import java.time.ZoneId
 import java.util.Locale
 import java.util.SortedMap
 import java.util.TreeMap
@@ -14,23 +13,23 @@ import javax.net.ssl.HttpsURLConnection
 
 const val SOURCE = "https://www.kylc.com/huilv/cardtrend/mastercard/usd/cny.html"
 private const val DAY_COUNT = 31
-private const val FORMAT = 0x4d01
-
-fun today(): Int = LocalDate.now(ZoneId.of("Asia/Shanghai")).toEpochDay().toInt()
+private const val LEGACY = 0x4d01
+private const val FORMAT = 0x4d02
 
 // Keys are epoch days. Values are USD per CNY in units of 10^-8.
 class Rates(
     val quotes: TreeMap<Int, Int> = TreeMap(),
     var week: Boolean = false,
-    val synced: Int = 0
+    val checkedDay: Int = 0,
+    val checkedSlot: Int = 0
 ) {
-    fun merge(incoming: SortedMap<Int, Int>, day: Int): Rates {
+    fun merge(incoming: SortedMap<Int, Int>, day: Int, slot: Int = 0): Rates {
         require(incoming.isNotEmpty() && incoming.lastKey() <= day)
         require(quotes.isEmpty() || incoming.lastKey() >= quotes.lastKey())
         val merged = TreeMap(quotes)
         merged.putAll(incoming)
         merged.headMap(merged.lastKey() - DAY_COUNT + 1).clear()
-        return Rates(merged, week, day)
+        return Rates(merged, week, day, slot)
     }
 
     fun visible(): Map<Int, Int> = if (week && quotes.isNotEmpty()) {
@@ -49,10 +48,11 @@ class Rates(
 
     // One versioned 8-byte header + at most 31 (date, rate) pairs.
     fun encode(): ByteArray {
-        require(quotes.size <= DAY_COUNT)
+        require(quotes.size <= DAY_COUNT && checkedSlot in 0..3)
         val out = ByteBuffer.allocate(8 + quotes.size * 8)
-        out.putShort(FORMAT.toShort()).put(if (week) 1.toByte() else 0.toByte())
-        out.put(quotes.size.toByte()).putInt(synced)
+        val flags = (checkedSlot shl 1) or (if (week) 1 else 0)
+        out.putShort(FORMAT.toShort()).put(flags.toByte())
+        out.put(quotes.size.toByte()).putInt(checkedDay)
         for ((date, rate) in quotes) out.putInt(date).putInt(rate)
         return out.array()
     }
@@ -61,11 +61,13 @@ class Rates(
         fun decode(bytes: ByteArray): Rates {
             require(bytes.size in 8..256)
             val buf = ByteBuffer.wrap(bytes)
-            require(buf.short.toInt() == FORMAT)
-            val mode = buf.get().toInt()
+            val format = buf.short.toInt()
+            require(format == LEGACY || format == FORMAT)
+            val flags = buf.get().toInt()
             val count = buf.get().toInt()
             val sync = buf.int
-            require(mode in 0..1 && count * 8 == buf.remaining())
+            require(flags in 0..7 && (format != LEGACY || flags <= 1))
+            require(sync >= 0 && count * 8 == buf.remaining())
             val rows = TreeMap<Int, Int>()
             repeat(count) {
                 val date = buf.int
@@ -74,7 +76,8 @@ class Rates(
                 rows[date] = value
             }
             require(count == rows.size && (count == 0 || rows.lastKey() - rows.firstKey() < DAY_COUNT))
-            return Rates(rows, mode == 1, sync)
+            // The v1.0 header stored just the week flag. Its check slot is unknown (zero).
+            return Rates(rows, flags and 1 != 0, sync, flags shr 1)
         }
     }
 }
@@ -115,7 +118,7 @@ object Kylc {
             connection.readTimeout = 12_000
             connection.instanceFollowRedirects = false
             connection.useCaches = false
-            connection.setRequestProperty("User-Agent", "MastercardView/1.0 (Android)")
+            connection.setRequestProperty("User-Agent", "MastercardView/1.1 (Android)")
             if (connection.responseCode != 200) throw IOException("HTTP " + connection.responseCode)
             connection.inputStream.bufferedReader(Charsets.UTF_8).use { reader ->
                 val html = StringBuilder()
